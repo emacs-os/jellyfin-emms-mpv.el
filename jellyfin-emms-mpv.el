@@ -2,8 +2,8 @@
 
 ;; Copyright (C) 2026 emacs-os
 
-;; Version: 0.15
-;; Package-Requires: ((emacs "27.1") (jellyfin "0.1"))
+;; Version: 0.16
+;; Package-Requires: ((emacs "27.1") (jellyfin "0.1") (mpv-canvas "0.1"))
 ;; Keywords: multimedia
 ;; URL: https://github.com/emacs-os/jellyfin-emms-mpv.el
 
@@ -127,9 +127,37 @@ Requires the `elcava' package and `parec'."
   :type 'boolean
   :group 'jellyfin)
 
+;; Plays video inside an Emacs buffer where canvas images exist.
+(declare-function mpv-canvas-play "mpv-canvas")
+(declare-function mpv-canvas-quit "mpv-canvas")
+(declare-function mpv-canvas-player-p "mpv-canvas")
+(declare-function mpv-canvas-available-p "mpv-canvas")
+
+(defcustom jellyfin-video-player 'auto
+  "Where movies and shows play.
+`auto' plays them inside Emacs when this Emacs can (a graphical frame
+with canvas images, as in Emacs 32, plus libmpv), and in a separate
+mpv window otherwise.  `canvas' always tries inside Emacs first;
+`external' always uses the mpv window.  If playing inside Emacs fails,
+the mpv window is used instead.  Either way the same mpv IPC session
+reports progress to Jellyfin."
+  :type '(choice (const :tag "Inside Emacs when possible" auto)
+                 (const :tag "Inside Emacs (mpv-canvas)" canvas)
+                 (const :tag "Separate mpv window" external))
+  :group 'jellyfin)
+
+(defun jellyfin--video-in-emacs-p ()
+  "Return t if video should play inside Emacs, per `jellyfin-video-player'."
+  (pcase jellyfin-video-player
+    ('external nil)
+    ('canvas (and (require 'mpv-canvas nil t) t))
+    (_ (and (require 'mpv-canvas nil t)
+            (mpv-canvas-available-p)))))
+
 ;;; --- mpv playback state (one session at a time) ---
 
-(defvar jellyfin--mpv-process nil "The mpv child process.")
+(defvar jellyfin--mpv-process nil
+  "The mpv child process, or the `mpv-canvas' player playing in Emacs.")
 (defvar jellyfin--mpv-ipc nil "Unix socket network process to mpv.")
 (defvar jellyfin--mpv-timer nil "30-second progress reporting timer.")
 (defvar jellyfin--mpv-item-ids nil "Vector of Jellyfin item IDs for current playlist.")
@@ -395,8 +423,10 @@ Results are cached in memory and on disk."
   (setq jellyfin--mpv-ipc nil)
   (let ((proc jellyfin--mpv-process))
     (setq jellyfin--mpv-process nil)
-    (when (and proc (process-live-p proc))
-      (delete-process proc)))
+    (cond ((and (processp proc) (process-live-p proc))
+           (delete-process proc))
+          ((and proc (fboundp 'mpv-canvas-player-p) (mpv-canvas-player-p proc))
+           (mpv-canvas-quit proc))))
   (when (and jellyfin--mpv-socket (file-exists-p jellyfin--mpv-socket))
     (delete-file jellyfin--mpv-socket))
   (setq jellyfin--mpv-socket nil
@@ -455,7 +485,12 @@ Results are cached in memory and on disk."
                         (jellyfin--report-playing
                          (aref jellyfin--mpv-item-ids data)))))
                    ((equal name "pause")
-                    (setq jellyfin--mpv-paused (eq data t))))))))
+                    (setq jellyfin--mpv-paused (eq data t)))
+                   ;; Keep the position current, so the final Stopped
+                   ;; report is exact rather than up to 30 s old.
+                   ((equal name "playback-time")
+                    (when (numberp data)
+                      (setq jellyfin--mpv-position data))))))))
           (error nil))))))
 
 (defun jellyfin--mpv-poll ()
@@ -485,6 +520,9 @@ Results are cached in memory and on disk."
           (process-send-string
            jellyfin--mpv-ipc
            "{\"command\":[\"observe_property\",2,\"pause\"]}\n")
+          (process-send-string
+           jellyfin--mpv-ipc
+           "{\"command\":[\"observe_property\",3,\"playback-time\"]}\n")
           ;; Start progress timer
           (setq jellyfin--mpv-timer
                 (run-at-time 5 30 #'jellyfin--mpv-poll))
@@ -509,16 +547,83 @@ Results are cached in memory and on disk."
   "Handle mpv PROC exit EVENT: report stopped, clean up."
   (when (and (eq proc jellyfin--mpv-process)
              (string-match-p "\\(?:finished\\|exited\\|killed\\)" event))
-    ;; Report stopped for current episode
-    (when (and jellyfin--mpv-playlist-pos
-               jellyfin--mpv-item-ids
-               (< jellyfin--mpv-playlist-pos
-                  (length jellyfin--mpv-item-ids)))
-      (jellyfin--report-stopped
-       (aref jellyfin--mpv-item-ids jellyfin--mpv-playlist-pos)
-       (or jellyfin--mpv-position 0)))
-    (jellyfin--mpv-cleanup)
-    (message "jellyfin: mpv exited")))
+    (jellyfin--mpv-finished)))
+
+(defun jellyfin--mpv-canvas-exited (player)
+  "Handle the end of the in-Emacs mpv PLAYER: report stopped, clean up."
+  (when (eq player jellyfin--mpv-process)
+    ;; mpv has already stopped, so cleanup must not quit it again.
+    (setq jellyfin--mpv-process nil)
+    (jellyfin--mpv-finished)))
+
+(defun jellyfin--mpv-finished ()
+  "Report the final position of the mpv session and clean up."
+  ;; Report stopped for current episode
+  (when (and jellyfin--mpv-playlist-pos
+             jellyfin--mpv-item-ids
+             (< jellyfin--mpv-playlist-pos
+                (length jellyfin--mpv-item-ids)))
+    (jellyfin--report-stopped
+     (aref jellyfin--mpv-item-ids jellyfin--mpv-playlist-pos)
+     (or jellyfin--mpv-position 0)))
+  (jellyfin--mpv-cleanup)
+  (message "jellyfin: mpv exited"))
+
+(defun jellyfin--mpv-start-external (args)
+  "Start the mpv program with command line ARGS; return its process."
+  (let ((proc (apply #'start-process "jellyfin-mpv" nil "mpv" args)))
+    (set-process-sentinel proc #'jellyfin--mpv-process-sentinel)
+    (set-process-query-on-exit-flag proc nil)
+    proc))
+
+(defun jellyfin--mpv-option (arg)
+  "Return mpv command line ARG --NAME=VALUE as (NAME . VALUE)."
+  (if (string-match "\\`--\\([^=]+\\)=\\(.*\\)\\'" arg)
+      (cons (match-string 1 arg) (match-string 2 arg))
+    (error "jellyfin: unexpected mpv argument %S" arg)))
+
+(defun jellyfin--mpv-start-canvas (args)
+  "Play in an Emacs buffer what mpv would play with command line ARGS.
+ARGS are --NAME=VALUE options followed by at most one URL; a
+--playlist option names the playlist.  Return the player, or signal
+an error if it cannot start."
+  (require 'mpv-canvas)
+  (let (options playlist urls)
+    (dolist (arg args)
+      (cond ((string-prefix-p "--playlist=" arg)
+             (setq playlist (substring arg (length "--playlist="))))
+            ((string-prefix-p "--" arg)
+             (push (jellyfin--mpv-option arg) options))
+            (t (push arg urls))))
+    (mpv-canvas-play (nreverse urls)
+                     :options (nreverse options)
+                     :playlist playlist
+                     :on-exit #'jellyfin--mpv-canvas-exited)))
+
+(defun jellyfin--mpv-titles (item-ids)
+  "Return display titles for ITEM-IDS (a vector), in order, or nil.
+Episodes read \"Series S01E02 Name\".  mpv shows these instead of the
+stream URL, which carries the access token.  One request fetches all."
+  (ignore-errors
+    (let* ((ids (append item-ids nil))
+           (items (alist-get 'Items
+                             (jellyfin-api-get
+                              "/Items"
+                              `(("userId" . ,(jellyfin-user-id))
+                                ("ids" . ,(string-join ids ","))))))
+           (by-id (mapcar (lambda (it) (cons (alist-get 'Id it) it))
+                          (append items nil))))
+      (mapcar (lambda (id)
+                (let ((it (cdr (assoc id by-id))))
+                  (cond ((null it) nil)
+                        ((equal (alist-get 'Type it) "Episode")
+                         (format "%s S%02dE%02d %s"
+                                 (or (alist-get 'SeriesName it) "?")
+                                 (or (alist-get 'ParentIndexNumber it) 0)
+                                 (or (alist-get 'IndexNumber it) 0)
+                                 (alist-get 'Name it)))
+                        (t (alist-get 'Name it)))))
+              ids))))
 
 (defun jellyfin--mpv-play (urls item-ids &optional start-secs)
   "Launch mpv with URLS and track playback for ITEM-IDS (vector).
@@ -538,20 +643,35 @@ Cleans up any existing session first."
           jellyfin--mpv-item-ids item-ids
           jellyfin--mpv-ipc-buf ""
           jellyfin--mpv-play-session-id (jellyfin-generate-play-session-id))
-    (if (= (length urls) 1)
-        (setq args (append args (list (car urls))))
-      ;; Write m3u playlist for multiple URLs
-      (let ((m3u-path "/tmp/jellyfin-shows.m3u"))
-        (with-temp-file m3u-path
-          (insert "#EXTM3U\n")
-          (dolist (url urls)
-            (insert url "\n")))
-        (setq args (append args (list (concat "--playlist=" m3u-path))))))
+    (let ((titles (jellyfin--mpv-titles item-ids)))
+      (if (= (length urls) 1)
+          (setq args (append args
+                             (and (car titles)
+                                  (list (concat "--force-media-title="
+                                                (car titles))))
+                             (list (car urls))))
+        ;; Write m3u playlist for multiple URLs, titled per entry
+        (let ((m3u-path "/tmp/jellyfin-shows.m3u"))
+          (with-temp-file m3u-path
+            (insert "#EXTM3U\n")
+            (let ((rest titles))
+              (dolist (url urls)
+                (let ((title (pop rest)))
+                  (when title
+                    (insert "#EXTINF:-1,"
+                            (replace-regexp-in-string "\n" " " title)
+                            "\n")))
+                (insert url "\n"))))
+          (setq args (append args (list (concat "--playlist=" m3u-path)))))))
     (setq jellyfin--mpv-process
-          (apply #'start-process "jellyfin-mpv" nil "mpv" args))
-    (set-process-sentinel jellyfin--mpv-process
-                          #'jellyfin--mpv-process-sentinel)
-    (set-process-query-on-exit-flag jellyfin--mpv-process nil)
+          (or (and (jellyfin--video-in-emacs-p)
+                   (condition-case err
+                       (jellyfin--mpv-start-canvas args)
+                     (error
+                      (message "jellyfin: playing in an mpv window (%s)"
+                               (error-message-string err))
+                      nil)))
+              (jellyfin--mpv-start-external args)))
     ;; Give mpv time to create the socket
     (run-at-time 1 nil #'jellyfin--mpv-connect)))
 

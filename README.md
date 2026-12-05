@@ -14,6 +14,7 @@ Browse and play music/video from a Jellyfin server via EMMS + mpv. Tracks playba
 - [jellyfin.el](https://github.com/emacs-os/jellyfin.el), the API client this package is built on
 - EMMS (music)
 - mpv (video)
+- [mpv-canvas](https://github.com/emacs-os/mpv-canvas), which plays video inside Emacs where canvas images exist (Emacs 32); elsewhere video opens in an mpv window
 
 ## Usage
 
@@ -38,7 +39,7 @@ Add credentials to `~/.authinfo` or `~/.authinfo.gpg`:
 machine your-server.example.com login USERNAME password PASSWORD
 ```
 
-Declare `jellyfin` before `jellyfin-emms-mpv` as shown below. It isn't on MELPA, so your package manager needs its recipe to install it as a dependency. Upgrading from 0.14 or earlier? Add the `jellyfin` block; nothing else in your config changes.
+Declare `jellyfin` and `mpv-canvas` before `jellyfin-emms-mpv` as shown below. They aren't on MELPA, so your package manager needs their recipes to install them as dependencies. mpv-canvas installs on any Emacs; where canvas images are missing (before Emacs 32, or in a terminal) it stays idle and video opens in an mpv window, so when you upgrade Emacs, movies start playing inside it with no config change. Upgrading from an earlier version? Add the `jellyfin` and `mpv-canvas` blocks; nothing else in your config changes.
 
 If your server uses a custom port (e.g. `http://your-server.example.com:8096`), include `port` in the `machine` entry:
 
@@ -64,6 +65,13 @@ user: USERNAME
   :ensure (:host github
            :repo "emacs-os/jellyfin.el"))
 
+(use-package mpv-canvas
+  :defer t
+  :ensure (:host github
+           :repo "emacs-os/mpv-canvas"
+           :files ("*.el" "native/*.c"
+                   "native/Makefile")))
+
 (use-package jellyfin-emms-mpv
   :defer t
   :ensure (:host github
@@ -88,6 +96,13 @@ user: USERNAME
   :straight (:host github
              :repo "emacs-os/jellyfin.el"))
 
+(use-package mpv-canvas
+  :defer t
+  :straight (:host github
+             :repo "emacs-os/mpv-canvas"
+             :files ("*.el" "native/*.c"
+                     "native/Makefile")))
+
 (use-package jellyfin-emms-mpv
   :defer t
   :straight (:host github
@@ -107,7 +122,7 @@ user: USERNAME
 
 ### mpv
 
-All streams are direct play (no transcoding).
+All streams are direct play (no transcoding). To play inside Emacs, mpv-canvas also needs libmpv's headers (included in the `mpv` package on Arch; `libmpv-dev` on Debian/Ubuntu, `mpv-devel` on Fedora), a C compiler and `make`. It builds its small C module by itself the first time a video plays; without these, video opens in an mpv window.
 
 ```bash
 # Arch
@@ -170,11 +185,12 @@ Example config used during development. Press `!` on a song in the EMMS playlist
 | `jellyfin-preferred-language` | `string` or `nil` | `nil` | ISO 639-2 three-letter audio language code: `"eng"`, `"fre"`, `"jpn"`, etc. Passed as `--alang` to mpv |
 | `jellyfin-subtitles` | `boolean` | `nil` | `t` to show subtitles matching `jellyfin-preferred-language` (`--slang`). Requires `jellyfin-preferred-language` to be set |
 | `jellyfin-emms-cover-art` | `boolean` | `t` | `t` to show album cover art in the EMMS playlist buffer (GUI Emacs only) |
+| `jellyfin-video-player` | `symbol` | `'auto` | `'auto` plays movies and shows inside Emacs when it can (a graphical frame with canvas images, as in Emacs 32, plus libmpv), with mpv's keys, subtitles and on-screen controller, and in a separate mpv window otherwise. `'canvas` always tries inside Emacs first; `'external` always uses the mpv window. If playing inside Emacs fails, the mpv window is used. Resume and progress reporting work the same either way |
 | `jellyfin-elcava-emms-experimental` | `boolean` | `nil` | `t` to show an embedded spectrum visualizer in the EMMS playlist. Requires [elcava](https://github.com/emacs-os/elcava) + `parec`. Linux only |
 
 ## How it works
 
-**Video** bypasses EMMS and spawns mpv directly. Playback position is tracked over mpv's IPC socket and reported to Jellyfin every 30s. Shows generate an m3u playlist from the chosen episode through end of season. Resume seeks to the saved position.
+**Video** bypasses EMMS and plays in mpv directly: libmpv inside an Emacs buffer where canvas images exist, a separate mpv process otherwise (see `jellyfin-video-player`). Either way playback is tracked over mpv's IPC socket and reported to Jellyfin every 30s, and the final position is reported when playback stops. Shows generate an m3u playlist from the chosen episode through end of season. Resume seeks to the saved position. mpv shows the item names as titles, never the stream URL (which carries the access token).
 
 **Audio** uses EMMS normally. Track metadata (title, artist, album, track number) is set via `emms-info-functions` so it works with the playlist display, modeline, etc.
 
