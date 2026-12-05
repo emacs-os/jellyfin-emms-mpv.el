@@ -1932,6 +1932,98 @@ Only `q', RET, mouse-1 and mouse scrolling are active; all other keys are suppre
 (declare-function elcava--compute-bars "elcava")
 (declare-function elcava--smooth-bars "elcava")
 
+;; Volume indicator under the bars: [++++++------] 45%.  On it, + and -
+;; change the volume and = sets it to 100.  It lives in the
+;; visualizer region, so the render timer redraws it with the bars; the
+;; level comes from `jellyfin--volume', which volume changes update at once
+;; and a read from mpv corrects a moment later.
+(defcustom jellyfin-volume-step 5
+  "Percentage points the volume changes per press of + or - on the indicator."
+  :type 'integer
+  :group 'jellyfin)
+
+(defconst jellyfin--volume-bar-width 20
+  "Number of cells in the volume indicator.")
+
+(defvar jellyfin--volume 100
+  "Last known mpv volume in percent, shown by the volume indicator.")
+
+(defvar jellyfin--volume-refresh-timer nil
+  "Timer that re-reads the volume from mpv after a change.")
+
+(defvar jellyfin--volume-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "+") #'jellyfin--volume-raise)
+    (define-key map (kbd "-") #'jellyfin--volume-lower)
+    (define-key map (kbd "=") #'jellyfin--volume-reset)
+    map)
+  "Keymap active on the volume indicator line.")
+
+(defvar emms-volume-mpv--volume-sync)
+(declare-function emms-volume-mpv-change "emms-volume-mpv")
+(declare-function emms-volume-mpv-synchronous-ipc "emms-volume-mpv")
+
+(defun jellyfin--volume-line ()
+  "Return the volume indicator line as a propertized string.
+Its length never changes, so the cursor can rest on it while it is redrawn."
+  (let* ((width jellyfin--volume-bar-width)
+         (filled (min width (round (* width (max 0 jellyfin--volume)) 100))))
+    (propertize (format "[%s%s] %3d%%\n"
+                        (make-string filled ?+)
+                        (make-string (- width filled) ?-)
+                        jellyfin--volume)
+                'keymap jellyfin--volume-map
+                'help-echo "+ raises the volume, - lowers it, = resets it to 100")))
+
+(defun jellyfin--volume-refresh ()
+  "Read the volume from mpv into `jellyfin--volume', in the background."
+  (when (and (bound-and-true-p emms-player-mpv-ipc-proc)
+             (require 'emms-volume-mpv nil t))
+    (make-thread
+     (lambda ()
+       (with-mutex emms-volume-mpv--volume-sync
+         (condition-case nil
+             (let ((volume (emms-volume-mpv-synchronous-ipc
+                            '(get_property volume))))
+               (when (numberp volume)
+                 (setq jellyfin--volume (round volume))))
+           (error nil)))))))
+
+(defun jellyfin--volume-change (amount)
+  "Change the mpv volume by AMOUNT percentage points."
+  (unless (require 'emms-volume-mpv nil t)
+    (user-error "emms-volume-mpv is not available"))
+  (emms-volume-mpv-change amount)
+  (setq jellyfin--volume (max 0 (+ jellyfin--volume amount)))
+  (when jellyfin--volume-refresh-timer
+    (cancel-timer jellyfin--volume-refresh-timer))
+  (setq jellyfin--volume-refresh-timer
+        (run-at-time 0.5 nil #'jellyfin--volume-refresh)))
+
+(defun jellyfin--volume-reset ()
+  "Set the mpv volume to 100 percent."
+  (interactive)
+  (unless (and (bound-and-true-p emms-player-mpv-ipc-proc)
+               (require 'emms-volume-mpv nil t))
+    (user-error "mpv is not running"))
+  (make-thread
+   (lambda ()
+     (with-mutex emms-volume-mpv--volume-sync
+       (with-demoted-errors "Failed to set the volume: %s"
+         (emms-volume-mpv-synchronous-ipc '(set_property volume 100))
+         (message "Native volume is 100%%")))))
+  (setq jellyfin--volume 100))
+
+(defun jellyfin--volume-raise ()
+  "Raise the mpv volume by `jellyfin-volume-step' percent."
+  (interactive)
+  (jellyfin--volume-change jellyfin-volume-step))
+
+(defun jellyfin--volume-lower ()
+  "Lower the mpv volume by `jellyfin-volume-step' percent."
+  (interactive)
+  (jellyfin--volume-change (- jellyfin-volume-step)))
+
 (defvar jellyfin--elcava-timer nil "Render timer for embedded visualizer.")
 (defvar jellyfin--elcava-rows 6 "Number of text rows for embedded visualizer.")
 
@@ -1991,6 +2083,7 @@ Only `q', RET, mouse-1 and mouse scrolling are active; all other keys are suppre
                           (when (< b (1- nbars))
                             (insert " ")))))
                     (insert "\n"))
+                  (insert (jellyfin--volume-line))
                   (put-text-property start (point) 'jellyfin-elcava t))))
             ;; Restore window point so cursor doesn't jump
             (goto-char saved-pt)
@@ -2051,7 +2144,9 @@ Requires the `elcava' package."
   "Start embedded elcava when a track starts (if enabled)."
   (when jellyfin-elcava-emms-experimental
     (jellyfin--elcava-stop)
-    (jellyfin--elcava-start)))
+    (jellyfin--elcava-start)
+    ;; mpv needs a moment to open its IPC socket.
+    (run-at-time 1 nil #'jellyfin--volume-refresh)))
 
 (provide 'jellyfin-emms-mpv)
 ;;; jellyfin-emms-mpv.el ends here

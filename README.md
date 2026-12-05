@@ -187,6 +187,7 @@ Example config used during development. Press `!` on a song in the EMMS playlist
 | `jellyfin-emms-cover-art` | `boolean` | `t` | `t` to show album cover art in the EMMS playlist buffer (GUI Emacs only) |
 | `jellyfin-video-player` | `symbol` | `'auto` | `'auto` plays movies and shows inside Emacs when it can (a graphical frame with canvas images, as in Emacs 32, plus libmpv), with mpv's keys, subtitles and on-screen controller, and in a separate mpv window otherwise. `'canvas` always tries inside Emacs first; `'external` always uses the mpv window. If playing inside Emacs fails, the mpv window is used. Resume and progress reporting work the same either way |
 | `jellyfin-elcava-emms-experimental` | `boolean` | `nil` | `t` to show an embedded spectrum visualizer in the EMMS playlist. Requires [elcava](https://github.com/emacs-os/elcava) + `parec`. Linux only |
+| `jellyfin-volume-step` | `integer` | `5` | Percent per press of `+` or `-` on the volume line under the visualizer (`=` sets 100). Uses mpv volume |
 
 ## How it works
 
