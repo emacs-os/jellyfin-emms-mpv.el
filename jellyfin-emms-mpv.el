@@ -755,21 +755,45 @@ Returns nil if IMAGE is nil."
 
 (defvar-local jellyfin--grid-state nil
   "Buffer-local state for re-rendering the grid on window resize.
-A plist (:items ITEMS :make-action FN :make-label FN) or nil.")
+A plist (:items ITEMS :make-action FN :make-label FN :buffer-name NAME
+:cols N) or nil.  Set after the major mode, which kills local variables.")
+
+(defconst jellyfin--grid-img-w 200 "Poster width in the grid, in pixels.")
+(defconst jellyfin--grid-min-gap 20 "Minimum gap between grid columns, in pixels.")
+
+(defun jellyfin--grid-columns ()
+  "Number of grid columns that fit in the selected window."
+  (max 1 (/ (window-body-width nil t)
+            (+ jellyfin--grid-img-w jellyfin--grid-min-gap))))
+
+(defun jellyfin--grid-item-at-point ()
+  "Index of the grid item at point, or of the first item on its line."
+  (or (get-text-property (point) 'jellyfin-grid-index)
+      (when-let* ((pos (text-property-not-all (line-beginning-position)
+                                              (line-end-position)
+                                              'jellyfin-grid-index nil)))
+        (get-text-property pos 'jellyfin-grid-index))))
 
 (defun jellyfin--grid-resize-handler (_frame)
-  "Re-render grids in all live Jellyfin buffers that have grid state."
+  "Re-render grids whose window now fits a different number of columns.
+Point stays on the same item."
   (dolist (buf (buffer-list))
     (when (and (buffer-live-p buf)
                (buffer-local-value 'jellyfin--grid-state buf))
       (when-let* ((win (get-buffer-window buf t)))
         (with-selected-window win
           (let ((state (buffer-local-value 'jellyfin--grid-state buf)))
-            (jellyfin--show-dired-render-grid
-             (plist-get state :items)
-             (plist-get state :make-action)
-             (plist-get state :make-label)
-             (plist-get state :buffer-name))))))))
+            (unless (eql (jellyfin--grid-columns) (plist-get state :cols))
+              (let ((item (jellyfin--grid-item-at-point)))
+                (jellyfin--show-dired-render-grid
+                 (plist-get state :items)
+                 (plist-get state :make-action)
+                 (plist-get state :make-label)
+                 (plist-get state :buffer-name))
+                (when-let* ((item)
+                            (pos (text-property-any (point-min) (point-max)
+                                                    'jellyfin-grid-index item)))
+                  (goto-char pos))))))))))
 
 (defun jellyfin--show-dired-render-grid (items make-action make-label
                                                &optional buffer-name)
@@ -778,21 +802,21 @@ Column count adapts to window width; images stay 200px with even spacing.
 Re-renders automatically when the window is resized.
 BUFFER-NAME defaults to \"*Jellyfin*\"."
   (let* ((buf (get-buffer-create (or buffer-name "*Jellyfin*")))
-         (img-w 200)
-         (min-gap 20))
+         (img-w jellyfin--grid-img-w)
+         (n 0))
     (switch-to-buffer buf)
-    (with-current-buffer buf
-      (setq jellyfin--grid-state
-            (list :items items :make-action make-action :make-label make-label
-                  :buffer-name (or buffer-name "*Jellyfin*")))
-      (add-hook 'window-size-change-functions #'jellyfin--grid-resize-handler))
+    (add-hook 'window-size-change-functions #'jellyfin--grid-resize-handler)
     (let* ((win-w (window-body-width nil t))
-           (cols (max 1 (/ win-w (+ img-w min-gap))))
+           (cols (jellyfin--grid-columns))
            (col-w (/ win-w cols))
            (groups (seq-partition items cols))
            (inhibit-read-only t))
       (erase-buffer)
       (jellyfin--preview-mode)
+      ;; After the major mode, which would kill this local variable.
+      (setq jellyfin--grid-state
+            (list :items items :make-action make-action :make-label make-label
+                  :buffer-name (or buffer-name "*Jellyfin*") :cols cols))
       (dolist (group groups)
         ;; Image row
         (let ((idx 0))
@@ -810,7 +834,8 @@ BUFFER-NAME defaults to \"*Jellyfin*\"."
                                                 (jellyfin--poster-placeholder-image)
                                                 img-w))
                                   'action action
-                                  'follow-link t))
+                                  'follow-link t
+                                  'jellyfin-grid-index (+ n idx)))
             (setq idx (1+ idx))))
         (insert "\n")
         ;; Title row
@@ -824,8 +849,10 @@ BUFFER-NAME defaults to \"*Jellyfin*\"."
               (insert-text-button label
                                   'action action
                                   'follow-link t
-                                  'face 'bold))
+                                  'face 'bold
+                                  'jellyfin-grid-index (+ n idx)))
             (setq idx (1+ idx))))
+        (setq n (+ n (length group)))
         (insert "\n\n"))
       (goto-char (point-min)))))
 
